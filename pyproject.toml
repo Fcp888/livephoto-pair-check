@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "livephoto-pair-check"
-version = "0.1.0"
-description = "Read-only Apple Live Photo pairing integrity auditor for Windows, NAS, and cross-platform photo migrations"
+version = "0.2.0"
+description = "Audit Apple Live Photos and copy verified pairs for Windows, NAS, and cross-platform photo migrations"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

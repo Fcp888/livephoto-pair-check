@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 from . import __version__
+from .copying import copy_paired
 from .report import csv_manifest, html_report, terminal
 from .scanner import scan_library
 
@@ -15,7 +16,7 @@ from .scanner import scan_library
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="livephoto-pair-check",
-        description="Read-only Apple Live Photo pairing integrity auditor (HEIC/JPEG + MOV/MP4).",
+        description="Audit Apple Live Photos and copy confirmed pairs (HEIC/JPEG + MOV/MP4).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -29,8 +30,29 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--force", action="store_true", help="Allow overwriting --csv/--report")
     scan.add_argument("--json", action="store_true", help="Emit JSON summary to stdout")
 
+    copy = sub.add_parser("copy-paired", allow_abbrev=False, help="Preview or copy confirmed pairs")
+    copy.add_argument("directory", type=Path, metavar="src-dir")
+    copy.add_argument("--out-dir", type=Path, required=True, help="Separate destination directory")
+    copy.add_argument("--apply", action="store_true", help="Copy and verify files (default: dry run)")
+    copy.add_argument("--no-exiftool", action="store_true", help="Use pure Python binary readers only")
+    copy.add_argument("--json", action="store_true", help="Emit JSON plan or results")
+
     args = parser.parse_args(argv)
     try:
+        if args.command == "copy-paired":
+            result = copy_paired(
+                args.directory, args.out_dir, apply=args.apply, use_exiftool=not args.no_exiftool
+            )
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                mode = "Copied and verified" if args.apply else "Dry run (use --apply to copy)"
+                print(f"{mode}: {len(result['pairs'])} pair(s) -> {result['out_dir']}")
+                for pair in result["pairs"]:
+                    for kind in ("still", "video"):
+                        print(f"  {pair[kind]} -> {pair['out_' + kind]}")
+            return 0
+
         result = scan_library(
             args.directory,
             use_exiftool=not args.no_exiftool,

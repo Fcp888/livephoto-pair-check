@@ -14,15 +14,24 @@ APPLE_CONTENT_ID_KEY = b"com.apple.quicktime.content.identifier"
 EXIF_IFD_TAG = 0x8769
 MAKER_NOTE_TAG = 0x927C
 APPLE_CONTENT_ID_TAG = 0x0011  # MakerApple tag 17
+MAX_STILL_BYTES = 128 * 1024 * 1024
+MAX_EXIF_BYTES = 8 * 1024 * 1024
+MAX_EXIF_ITEMS = 4096
+MAX_ID_BYTES = 512
 
 
 def _clean_id(value: str | bytes | None) -> str | None:
     if value is None:
         return None
     if isinstance(value, bytes):
-        text = value.decode("utf-8", errors="ignore")
-    else:
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(value, str):
         text = value
+    else:
+        return None
     text = text.strip().strip("\x00").strip()
     if not text or len(text) > 128:
         return None
@@ -49,7 +58,7 @@ def _parse_apple_makernote(buf: bytes) -> str | None:
         return None
     for idx in range(count):
         tag, field_type, num_vals, raw_val = struct.unpack_from(endian + "HHII", buf, pos + idx * 12)
-        if tag == APPLE_CONTENT_ID_TAG and field_type == 2 and num_vals > 0:
+        if tag == APPLE_CONTENT_ID_TAG and field_type == 2 and 0 < num_vals <= MAX_ID_BYTES:
             if num_vals <= 4:
                 val_bytes = buf[pos + idx * 12 + 8 : pos + idx * 12 + 8 + num_vals]
                 return _clean_id(val_bytes)
@@ -58,27 +67,25 @@ def _parse_apple_makernote(buf: bytes) -> str | None:
     return None
 
 
-def _read_tiff_ifd(tiff: bytes, offset: int, endian: str) -> dict[int, tuple[int, int, bytes]]:
+def _read_tiff_tag(tiff: bytes, offset: int, endian: str, wanted: int) -> bytes | None:
+    # Never materialize unrelated IFD values. Many tags can reference the same large payload.
     if offset + 2 > len(tiff):
-        return {}
+        return None
     count = struct.unpack_from(endian + "H", tiff, offset)[0]
     pos = offset + 2
     if pos + count * 12 > len(tiff):
-        return {}
-    out: dict[int, tuple[int, int, bytes]] = {}
-    unit_sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1}
+        return None
     for idx in range(count):
         entry_off = pos + idx * 12
         tag, field_type, num_vals, raw_val = struct.unpack_from(endian + "HHII", tiff, entry_off)
-        byte_len = unit_sizes.get(field_type, 1) * num_vals
-        if byte_len <= 4:
-            payload = tiff[entry_off + 8 : entry_off + 8 + byte_len]
-        elif raw_val + byte_len <= len(tiff):
-            payload = tiff[raw_val : raw_val + byte_len]
-        else:
-            payload = b""
-        out[tag] = (field_type, num_vals, payload)
-    return out
+        if tag != wanted:
+            continue
+        if tag == EXIF_IFD_TAG and field_type == 4 and num_vals == 1:
+            return tiff[entry_off + 8 : entry_off + 12]
+        if tag == MAKER_NOTE_TAG and field_type in (1, 7) and 16 <= num_vals <= MAX_EXIF_BYTES:
+            if raw_val + num_vals <= len(tiff):
+                return tiff[raw_val : raw_val + num_vals]
+    return None
 
 
 def _extract_from_tiff(tiff: bytes) -> str | None:
@@ -93,20 +100,18 @@ def _extract_from_tiff(tiff: bytes) -> str | None:
     magic, ifd0_offset = struct.unpack_from(endian + "HI", tiff, 2)
     if magic != 42:
         return None
-    ifd0 = _read_tiff_ifd(tiff, ifd0_offset, endian)
-    exif_entry = ifd0.get(EXIF_IFD_TAG)
-    if exif_entry and len(exif_entry[2]) >= 4:
-        exif_off = struct.unpack_from(endian + "I", exif_entry[2], 0)[0]
-        exif_ifd = _read_tiff_ifd(tiff, exif_off, endian)
-        maker = exif_ifd.get(MAKER_NOTE_TAG)
-        if maker and maker[2]:
-            cid = _parse_apple_makernote(maker[2])
+    exif_entry = _read_tiff_tag(tiff, ifd0_offset, endian, EXIF_IFD_TAG)
+    if exif_entry:
+        exif_off = struct.unpack(endian + "I", exif_entry)[0]
+        maker = _read_tiff_tag(tiff, exif_off, endian, MAKER_NOTE_TAG)
+        if maker:
+            cid = _parse_apple_makernote(maker)
             if cid:
                 return cid
     # Also support direct MakerNote in IFD0 if present
-    direct = ifd0.get(MAKER_NOTE_TAG)
-    if direct and direct[2]:
-        return _parse_apple_makernote(direct[2])
+    direct = _read_tiff_tag(tiff, ifd0_offset, endian, MAKER_NOTE_TAG)
+    if direct:
+        return _parse_apple_makernote(direct)
     return None
 
 
@@ -194,6 +199,8 @@ def _parse_iinf_exif_ids(buf: bytes, start: int, end: int) -> set[int]:
             continue
         if item_type == b"Exif":
             exif_ids.add(item_id)
+            if len(exif_ids) > MAX_EXIF_ITEMS:
+                return set()
     return exif_ids
 
 
@@ -206,6 +213,8 @@ def _parse_iloc_ranges(buf: bytes, start: int, end: int, wanted_ids: set[int]) -
     length_size = b1 & 0xF
     base_offset_size = (b2 >> 4) & 0xF
     index_size = (b2 & 0xF) if version in (1, 2) else 0
+    if version > 2 or not length_size or max(offset_size, length_size, base_offset_size, index_size) > 8:
+        return []
     pos = start + 6
     if version < 2:
         if pos + 2 > end:
@@ -229,23 +238,32 @@ def _parse_iloc_ranges(buf: bytes, start: int, end: int, wanted_ids: set[int]) -
         return val
 
     ranges: list[tuple[int, int]] = []
+    total_bytes = 0
     try:
         for _ in range(item_count):
             item_id = read_int(4 if version == 2 else 2)
-            if version in (1, 2):
-                pos += 2  # construction_method
-            pos += 2  # data_reference_index
+            method = read_int(2) if version in (1, 2) else 0
+            reference = read_int(2)
             base_offset = read_int(base_offset_size)
             extent_count = read_int(2)
+            extent_bytes = extent_count * (index_size + offset_size + length_size)
+            if pos + extent_bytes > end:
+                return []
+            if item_id not in wanted_ids or method or reference:
+                pos += extent_bytes
+                continue
             for _ in range(extent_count):
                 if index_size:
                     read_int(index_size)
                 ext_offset = read_int(offset_size)
                 ext_len = read_int(length_size)
-                if item_id in wanted_ids and ext_len > 0:
+                if ext_len > 0:
+                    total_bytes += ext_len
+                    if len(ranges) >= MAX_EXIF_ITEMS or total_bytes > MAX_EXIF_BYTES:
+                        return []
                     ranges.append((base_offset + ext_offset, base_offset + ext_offset + ext_len))
     except ValueError:
-        return ranges
+        return []
     return ranges
 
 
@@ -264,11 +282,10 @@ def _read_heic_content_id(data: bytes) -> str | None:
             for rstart, rend in _parse_iloc_ranges(data, iloc_span[0], iloc_span[1], exif_ids):
                 if rend > len(data) or rend - rstart < 12:
                     continue
-                exif_block = data[rstart:rend]
                 # HEIF Exif item starts with 4-byte offset to TIFF header.
-                tiff_offset = struct.unpack_from(">I", exif_block, 0)[0]
-                if 4 + tiff_offset + 8 <= len(exif_block):
-                    cid = _extract_from_tiff(exif_block[4 + tiff_offset :])
+                tiff_start = rstart + 4 + struct.unpack_from(">I", data, rstart)[0]
+                if tiff_start + 8 <= rend:
+                    cid = _extract_from_tiff(data[tiff_start:rend])
                     if cid:
                         return cid
     return None
@@ -276,11 +293,7 @@ def _read_heic_content_id(data: bytes) -> str | None:
 
 def _parse_qt_meta_content_id(data: bytes, start: int, end: int) -> str | None:
     # QuickTime meta may or may not have a 4-byte FullBox version/flags prefix.
-    children_start = start
-    if start + 12 <= end and data[start + 4 : start + 8] in (b"hdlr", b"keys", b"ilst"):
-        children_start = start + 4
-    elif start + 12 <= end and data[start + 8 : start + 12] in (b"hdlr", b"keys", b"ilst"):
-        children_start = start + 4
+    children_start = start + 4 if data[start : start + 4] == b"\x00" * 4 else start
     target_idx: int | None = None
     ilst_span: tuple[int, int] | None = None
     for btype, bstart, bend in _iter_boxes(data, children_start, end):
@@ -293,8 +306,7 @@ def _parse_qt_meta_content_id(data: bytes, start: int, end: int) -> str | None:
                 ksize = struct.unpack_from(">I", data, pos)[0]
                 if ksize < 8 or pos + ksize > bend:
                     break
-                key_name = data[pos + 8 : pos + ksize]
-                if key_name == APPLE_CONTENT_ID_KEY:
+                if ksize == 8 + len(APPLE_CONTENT_ID_KEY) and data.startswith(APPLE_CONTENT_ID_KEY, pos + 8):
                     target_idx = idx
                 pos += ksize
         elif btype == b"ilst":
@@ -306,7 +318,7 @@ def _parse_qt_meta_content_id(data: bytes, start: int, end: int) -> str | None:
         if btype != wanted_tag:
             continue
         for ctype, cstart, cend in _iter_boxes(data, bstart, bend):
-            if ctype == b"data" and cstart + 8 < cend:
+            if ctype == b"data" and 0 < cend - cstart - 8 <= MAX_ID_BYTES:
                 return _clean_id(data[cstart + 8 : cend])
     return None
 
@@ -344,7 +356,7 @@ def _exiftool_fallback(path: Path) -> str | None:
         if res.returncode != 0:
             return None
         rows = json.loads(res.stdout)
-        if rows and isinstance(rows, list):
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
             row = rows[0]
             return _clean_id(row.get("ContentIdentifier") or row.get("MediaGroupUUID"))
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -379,8 +391,9 @@ def _read_mov_moov_from_file(path: Path) -> str | None:
                     payload_size = size - header_len
                     if payload_size > 64 * 1024 * 1024:
                         return None
-                    moov_bytes = fh.read(payload_size)
-                    return _read_mov_content_id(struct.pack(">I4s", size if size < 2**32 else 0, b"moov") + moov_bytes)
+                    # Keep the original header, including a possible 64-bit size.
+                    fh.seek(pos)
+                    return _read_mov_content_id(fh.read(size))
                 pos += size
     except OSError:
         return None
@@ -395,9 +408,11 @@ def read_content_identifier(path: Path, *, use_exiftool: bool = True) -> tuple[s
         cid = _read_mov_moov_from_file(path)
     else:
         try:
-            if path.stat().st_size > 128 * 1024 * 1024:
+            size = path.stat().st_size
+            if size > MAX_STILL_BYTES:
                 return (None, "too_large")
-            data = path.read_bytes()
+            with path.open("rb") as fh:
+                data = fh.read(size)
         except OSError:
             return None, "unreadable"
         if ext in {".jpg", ".jpeg"}:
