@@ -5,9 +5,39 @@ from __future__ import annotations
 import csv
 from html import escape
 import io
+import os
+import shlex
+import subprocess
 
 
-def terminal(result: dict) -> str:
+def _shell_quote(value: str) -> str:
+    if os.name == "nt":
+        return subprocess.list2cmdline([value])
+    return shlex.quote(value)
+
+
+def _skipped_summary(summary: dict) -> str:
+    parts = [
+        f"{summary[key]} {label}"
+        for key, label in (
+            ("conflicts", "conflict(s)"),
+            ("orphan_still", "orphan photo(s)"),
+            ("orphan_motion", "orphan video(s)"),
+            ("possible_pairs", "possible pair(s)"),
+            ("regular_media", "regular file(s)"),
+        )
+        if summary[key] > 0
+    ]
+    return ", ".join(parts)
+
+
+def terminal(
+    result: dict,
+    *,
+    no_exiftool: bool = False,
+    exiftool_notice: str | None = None,
+    wrote_export: bool = False,
+) -> str:
     s = result["summary"]
     lines = [
         f"LIVEPHOTO PAIR CHECK   {s['total_files']} media file(s)",
@@ -24,6 +54,83 @@ def terminal(result: dict) -> str:
         lines.append(f"  ORPHAN_MOV    {om['rel_path']}  [{om['content_id']}]")
     for os_ in result["orphan_still"]:
         lines.append(f"  ORPHAN_STILL  {os_['rel_path']}  [{os_['content_id']}]")
+
+    lines.append("")
+    lines.append("Next steps:")
+    has_risk = s["conflicts"] > 0 or s["possible_pairs"] > 0
+    has_orphans = s["orphan_motion"] > 0 or s["orphan_still"] > 0
+    if s["confirmed_pairs"] > 0:
+        lines.append(f"  Paired Live Photos : {s['confirmed_pairs']} confirmed pair(s) ready to copy safely")
+    else:
+        lines.append("  Paired Live Photos : 0 confirmed pair(s) found (nothing to copy yet)")
+    if has_orphans:
+        lines.append(
+            f"  Orphan files       : {s['orphan_still']} orphan photo(s), "
+            f"{s['orphan_motion']} orphan video(s) (missing the other half)"
+        )
+    if has_risk:
+        lines.append(
+            f"  Duplicate / risky  : {s['conflicts']} conflict(s), "
+            f"{s['possible_pairs']} possible pair(s) (review manually; nothing was modified)"
+        )
+    if not has_orphans and not has_risk and s["confirmed_pairs"] > 0:
+        lines.append("  Health             : clean scan, no conflicts or orphans detected")
+    if s["regular_media"] > 0:
+        lines.append(f"  Regular media      : {s['regular_media']} file(s) without Live Photo IDs (not broken)")
+    if s["confirmed_pairs"] > 0:
+        extra = " --no-exiftool" if no_exiftool else ""
+        src_arg = _shell_quote(result["directory"])
+        lines.append(
+            f"  Preview copy (safe): livephoto-pair-check copy-paired {src_arg} --out-dir <separate-folder>{extra}"
+        )
+        lines.append("  Copy & verify      : re-run that command with --apply after checking the preview")
+    if (has_orphans or has_risk) and not wrote_export:
+        lines.append("  Inspect details    : add --report audit.html or --csv pairs.csv to review every item")
+    if exiftool_notice:
+        lines.append("")
+        lines.append(exiftool_notice)
+    return "\n".join(lines)
+
+
+def copy_terminal(
+    result: dict,
+    *,
+    no_exiftool: bool = False,
+    exiftool_notice: str | None = None,
+) -> str:
+    applied = not result["dry_run"]
+    mode = "Copied and verified" if applied else "Dry run (use --apply to copy)"
+    pairs = result["pairs"]
+    lines = [f"{mode}: {len(pairs)} pair(s) -> {result['out_dir']}"]
+    for pair in pairs:
+        for kind in ("still", "video"):
+            lines.append(f"  {pair[kind]} -> {pair['out_' + kind]}")
+
+    lines.append("")
+    lines.append("Next steps:")
+    skipped = _skipped_summary(result["summary"])
+    if skipped:
+        lines.append(f"  Skipped (not confirmed): {skipped}")
+    if applied:
+        if pairs:
+            lines.append("  Originals are untouched; all copied files passed SHA-256 verification.")
+        else:
+            lines.append("  No confirmed Live Photo pairs found; destination folder was not created.")
+    elif pairs:
+        extra = " --no-exiftool" if no_exiftool else ""
+        src_arg = _shell_quote(result["directory"])
+        out_arg = _shell_quote(result["out_dir"])
+        lines.append("  Nothing was written yet. Re-run to copy and SHA-256 verify:")
+        lines.append(f"    livephoto-pair-check copy-paired {src_arg} --out-dir {out_arg}{extra} --apply")
+    else:
+        lines.append("  No confirmed Live Photo pairs to copy; no files or folders will be created.")
+        lines.append(
+            f"  Run `livephoto-pair-check scan {_shell_quote(result['directory'])} --report audit.html` "
+            "to inspect unmatched files."
+        )
+    if exiftool_notice:
+        lines.append("")
+        lines.append(exiftool_notice)
     return "\n".join(lines)
 
 

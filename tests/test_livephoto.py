@@ -346,5 +346,153 @@ class CopyPairedTests(unittest.TestCase):
         self.assertEqual(competitor.read_bytes(), b"keep")
 
 
+class GuidanceAndAdapterTests(unittest.TestCase):
+    def test_help_epilog_includes_copy_paste_examples(self):
+        with patch("sys.stdout", StringIO()) as stdout, self.assertRaises(SystemExit) as caught:
+            main(["--help"])
+        self.assertEqual(caught.exception.code, 0)
+        text = stdout.getvalue()
+        for snippet in ("examples:", "scan ./Photos", "--report audit.html", "copy-paired ./Photos", "--apply", "--no-exiftool", "exit codes:"):
+            self.assertIn(snippet, text)
+
+    def test_missing_and_file_paths_give_actionable_errors(self):
+        with _workspace() as root:
+            missing = root / "does-not-exist"
+            with patch("sys.stderr", StringIO()) as stderr:
+                self.assertEqual(main(["scan", str(missing), "--no-exiftool"]), 2)
+            self.assertIn("directory not found", stderr.getvalue())
+            self.assertIn("quotes", stderr.getvalue())
+
+            file_path = root / "photo.jpg"
+            file_path.write_bytes(b"not-a-dir")
+            with patch("sys.stderr", StringIO()) as stderr:
+                self.assertEqual(main(["scan", str(file_path), "--no-exiftool"]), 2)
+            self.assertIn("not a directory", stderr.getvalue())
+
+            with patch("sys.stdout", StringIO()) as stdout, patch("sys.stderr", StringIO()) as stderr:
+                self.assertEqual(main(["scan", str(missing), "--no-exiftool", "--json"]), 2)
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertIn("directory not found", json.loads(stdout.getvalue())["error"])
+
+    def test_exiftool_missing_notice_and_json_purity(self):
+        with _workspace() as root:
+            src = root / "library"
+            src.mkdir()
+            (src / "IMG_0001.JPG").write_bytes(_build_jpeg("PAIR-X"))
+            (src / "IMG_0001.MOV").write_bytes(_build_mov("PAIR-X"))
+            (src / "regular.JPG").write_bytes(_build_jpeg(None))
+            dest = root / "paired"
+
+            with patch("livephoto_pair_check.metadata.shutil.which", return_value=None):
+                with patch("sys.stdout", StringIO()) as stdout:
+                    self.assertEqual(main(["scan", str(src)]), 0)
+                scan_text = stdout.getvalue()
+                for snippet in (
+                    "Still works without it",
+                    "winget install -e --id OliverBetz.ExifTool",
+                    "brew install exiftool",
+                    "sudo apt install libimage-exiftool-perl",
+                    "Next steps:",
+                    "1 confirmed pair(s) ready to copy safely",
+                    "1 file(s) without Live Photo IDs (not broken)",
+                    "copy-paired",
+                ):
+                    self.assertIn(snippet, scan_text)
+
+                with patch("sys.stdout", StringIO()) as stdout:
+                    self.assertEqual(main(["scan", str(src), "--no-exiftool"]), 0)
+                self.assertNotIn("winget install", stdout.getvalue())
+
+                with patch("sys.stdout", StringIO()) as stdout, patch("sys.stderr", StringIO()) as stderr:
+                    self.assertEqual(main(["scan", str(src), "--json"]), 0)
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertEqual(json.loads(stdout.getvalue())["summary"]["confirmed_pairs"], 1)
+
+                with patch("sys.stdout", StringIO()) as stdout:
+                    self.assertEqual(main(["copy-paired", str(src), "--out-dir", str(dest)]), 0)
+                copy_text = stdout.getvalue()
+                self.assertIn("Skipped (not confirmed): 1 regular file(s)", copy_text)
+                self.assertIn("--apply", copy_text)
+                self.assertIn("winget install -e --id OliverBetz.ExifTool", copy_text)
+
+    def test_terminal_quotes_paths_with_spaces_and_skips_appledouble(self):
+        import unicodedata
+
+        with _workspace() as root:
+            spaced = root / "My Photos"
+            spaced.mkdir()
+            nfd = unicodedata.normalize("NFD", "caf\u00e9")
+            nfc = unicodedata.normalize("NFC", "caf\u00e9")
+            (spaced / f"{nfd}.JPG").write_bytes(_build_jpeg("CAFE-1"))
+            (spaced / f"{nfc.upper()}.MOV").write_bytes(_build_mov("CAFE-1"))
+            (spaced / "._IMG_0001.JPG").write_bytes(_build_jpeg("APPLEDOUBLE-IGNORE"))
+            with patch("sys.stdout", StringIO()) as stdout:
+                self.assertEqual(main(["scan", str(spaced), "--no-exiftool"]), 0)
+            text = stdout.getvalue()
+            self.assertIn("2 media file(s)", text)
+            expected_quoted = f'"{spaced}"' if os.name == "nt" else f"'{spaced}'"
+            self.assertIn(expected_quoted, text)
+            self.assertIn("--out-dir <separate-folder> --no-exiftool", text)
+
+            empty = root / "empty"
+            empty.mkdir()
+            with patch("sys.stdout", StringIO()) as stdout:
+                self.assertEqual(main(["scan", str(empty), "--no-exiftool"]), 0)
+            self.assertIn("0 confirmed pair(s) found", stdout.getvalue())
+            self.assertNotIn("--out-dir", stdout.getvalue())
+
+    def test_unix_hardlink_error_gives_exfat_guidance(self):
+        import errno
+
+        with _workspace() as root:
+            staged = root / "tmp"
+            target = root / "out.mov"
+            staged.write_bytes(b"data")
+            with patch.object(copying.os, "name", "posix"), patch.object(
+                copying.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")
+            ):
+                with self.assertRaises(OSError) as caught:
+                    copying._publish(staged, target)
+            msg = str(caught.exception)
+            self.assertIn("hard links", msg)
+            self.assertIn("APFS/ext4", msg)
+            self.assertIn("exFAT/FAT32/SMB", msg)
+
+    def test_exiftool_fallback_preserves_utf8_and_separator_args(self):
+        from types import SimpleNamespace
+        from livephoto_pair_check import metadata
+
+        with _workspace() as root:
+            sample = root / "photo.jpg"
+            sample.write_bytes(b"no-exif")
+            fake_run = SimpleNamespace(returncode=0, stdout=json.dumps([{"ContentIdentifier": "abc-123"}]))
+            with patch.object(metadata, "find_exiftool", return_value="/usr/bin/exiftool"), patch.object(
+                metadata.subprocess, "run", return_value=fake_run
+            ) as mock_run:
+                self.assertEqual(metadata.read_content_identifier(sample, use_exiftool=True), ("ABC-123", "exiftool"))
+            self.assertEqual(
+                mock_run.call_args.args[0],
+                [
+                    "/usr/bin/exiftool",
+                    "-charset",
+                    "filename=UTF8",
+                    "-j",
+                    "-ContentIdentifier",
+                    "-MediaGroupUUID",
+                    "--",
+                    str(sample),
+                ],
+            )
+
+    def test_csv_file_has_no_double_crlf_on_windows(self):
+        with _workspace() as root:
+            (root / "IMG_0001.JPG").write_bytes(_build_jpeg("CSV-1"))
+            (root / "IMG_0001.MOV").write_bytes(_build_mov("CSV-1"))
+            csv_path = root / "pairs.csv"
+            with patch("sys.stdout", StringIO()):
+                self.assertEqual(main(["scan", str(root), "--no-exiftool", "--csv", str(csv_path)]), 0)
+            self.assertNotIn(b"\r\r\n", csv_path.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

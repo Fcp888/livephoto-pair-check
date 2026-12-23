@@ -44,7 +44,7 @@ The first command previews the export without creating files or directories. Rev
 - **HEIC / HEIF** reads the `Exif` item via `meta` → `iinf`/`iloc` and honors the TIFF header offset.
 - **MOV / MP4** skips `mdat` and looks up `com.apple.quicktime.content.identifier` in `keys` and `ilst` under `moov/meta` or `moov/udta/meta`.
 - The built-in readers limit stills to 128 MiB, `moov` payloads to 64 MiB and HEIC Exif extents to 8 MiB total per metadata box. Missing or unreadable IDs cannot confirm a pair.
-- Both commands can use ExifTool if available on PATH. Use `--no-exiftool` to disable this fallback.
+- Both commands can use ExifTool if available on PATH (`winget install -e --id OliverBetz.ExifTool`, `brew install exiftool`, or `sudo apt install libimage-exiftool-perl`). Use `--no-exiftool` to disable this fallback.
 
 ### Conservative classification
 
@@ -84,6 +84,19 @@ livephoto-pair-check copy-paired D:\iPhoneBackup --out-dir E:\Paired --no-exifto
 内置解析器支持大小端 Apple MakerNote、带非零 TIFF 偏移的 HEIC，以及 `moov/meta` 和 `moov/udta/meta` 两种视频结构。静态图上限为 128 MiB，`moov` 内容上限为 64 MiB，每个 HEIC 元数据框的 Exif 数据合计上限为 8 MiB。默认可调用本机已有的 ExifTool 兜底，加 `--no-exiftool` 仅用标准库。
 
 ## Development / 测试
+
+```text
+src/livephoto_pair_check/
+  cli.py        CLI arguments, help examples, exit codes, JSON/file I/O
+  scanner.py    Read-only directory scan and conservative Live Photo pairing
+  copying.py    Flat export planner, staging, SHA-256 verification, publish/rollback
+  report.py     Terminal next-step summaries, CSV manifest, offline HTML report
+  metadata.py   Extension dispatch and optional ExifTool fallback adapter
+  isobmff.py    Pure stdlib ISO BMFF / QuickTime readers (HEIC, MOV/MP4)
+  exif.py       Pure stdlib Exif / TIFF / Apple MakerNote / JPEG readers
+tests/
+  test_livephoto.py
+```
 
 ```sh
 python -m unittest discover -s tests -v

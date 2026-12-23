@@ -50,7 +50,7 @@ def _publish(staged: Path, target: Path) -> None:
                 raise OSError(
                     exc.errno,
                     f"Destination filesystem does not support hard links ({target.parent}). "
-                    "Use a local POSIX volume instead of exFAT/FAT32/some SMB mounts.",
+                    "Use a local POSIX volume (APFS/ext4) first, then move the finished folder to exFAT/FAT32/SMB.",
                 ) from exc
             raise
 
@@ -90,9 +90,11 @@ def _copy_pair(root: Path, dest: Path, pair: dict) -> None:
 def copy_paired(root: Path, dest: Path, *, apply: bool = False, use_exiftool: bool = True) -> dict:
     root, dest = root.resolve(), dest.resolve()
     if dest.is_relative_to(root) or root.is_relative_to(dest):
-        raise ValueError("source and destination directories must not overlap")
+        raise ValueError(
+            f"source and destination directories must not overlap (choose a separate folder outside {root})"
+        )
     if dest.exists() and not dest.is_dir():
-        raise ValueError(f"destination is not a directory: {dest}")
+        raise ValueError(f"destination is not a directory (pass a folder path, not a file): {dest}")
 
     scan = scan_library(root, use_exiftool=use_exiftool)
     taken = {name_key(entry.stem) for entry in dest.iterdir()} if dest.exists() else set()

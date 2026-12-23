@@ -39,8 +39,13 @@ def _canonical_stem(stem: str) -> str:
 
 def scan_library(root: Path, *, use_exiftool: bool = True, recursive: bool = True) -> dict:
     root = Path(root).resolve()
+    if not root.exists():
+        raise ValueError(
+            f"directory not found: {root} "
+            "(check the path, wrap paths with spaces in quotes, and verify the drive is connected)"
+        )
     if not root.is_dir():
-        raise ValueError(f"directory not found: {root}")
+        raise ValueError(f"not a directory (pass a folder path, not a file): {root}")
 
     items: list[MediaItem] = []
     iterator = root.rglob("*") if recursive else root.iterdir()
