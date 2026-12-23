@@ -69,7 +69,7 @@ def html_report(result: dict) -> str:
         )
     for c in result["conflicts"]:
         rows.append(
-            f'<tr><td><span class="b err">CONFLICT</span></td><td><code>{e(c.get("content_id", "—"))}</code></td>'
+            f'<tr><td><span class="b err">CONFLICT</span></td><td><code>{e(c.get("content_id") or "—")}</code></td>'
             f'<td><code>{e(_fmt_items(c["stills"]))}</code></td><td><code>{e(_fmt_items(c["videos"]))}</code></td><td>{e(c["reason"])}</td></tr>'
         )
     for m in result["orphan_motion"]:
@@ -119,6 +119,8 @@ code{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
 .b.warn{{background:rgba(246,224,94,.16);color:#faf089}}
 .b.err{{background:rgba(252,129,129,.18);color:#feb2b2}}
 .privacy{{color:var(--muted);font-size:12px;margin-top:14px}}
+@media(max-width:640px){{body{{padding:16px 14px}}}}
+@media print{{body{{background:#fff;color:#111;padding:12px}}.kpi,.card{{background:#fff;border-color:#ccc}}}}
 </style>
 </head>
 <body>

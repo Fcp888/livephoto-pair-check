@@ -6,10 +6,16 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import re
+import unicodedata
 
 from .metadata import STILL_EXTENSIONS, VIDEO_EXTENSIONS, read_content_identifier
 
 EDITED_STEM = re.compile(r"^(IMG_)E(\d+)$", re.I)
+
+
+def name_key(text: str) -> str:
+    """Normalize macOS NFD and Windows/Linux NFC filenames identically."""
+    return unicodedata.normalize("NFC", text).casefold()
 
 
 @dataclass(frozen=True)
@@ -27,8 +33,8 @@ def _canonical_stem(stem: str) -> str:
     # Treat IMG_E1234 (iOS edited variant) alongside IMG_1234 when checking filename-based possible matches.
     m = EDITED_STEM.match(stem)
     if m:
-        return (m.group(1) + m.group(2)).casefold()
-    return stem.casefold()
+        return name_key(m.group(1) + m.group(2))
+    return name_key(stem)
 
 
 def scan_library(root: Path, *, use_exiftool: bool = True, recursive: bool = True) -> dict:
@@ -38,8 +44,8 @@ def scan_library(root: Path, *, use_exiftool: bool = True, recursive: bool = Tru
 
     items: list[MediaItem] = []
     iterator = root.rglob("*") if recursive else root.iterdir()
-    for path in sorted(iterator, key=lambda p: p.as_posix().casefold()):
-        if not path.is_file():
+    for path in sorted(iterator, key=lambda p: name_key(p.as_posix())):
+        if not path.is_file() or path.name.startswith("._"):
             continue
         ext = path.suffix.lower()
         if ext in STILL_EXTENSIONS:
@@ -61,7 +67,7 @@ def scan_library(root: Path, *, use_exiftool: bool = True, recursive: bool = Tru
                 size_bytes=size,
                 content_id=cid,
                 id_source=source,
-                folder_key=path.parent.relative_to(root).as_posix().casefold(),
+                folder_key=name_key(path.parent.relative_to(root).as_posix()),
                 stem_key=_canonical_stem(path.stem),
             )
         )
@@ -91,7 +97,7 @@ def scan_library(root: Path, *, use_exiftool: bool = True, recursive: bool = Tru
                     "content_id": cid,
                     "still": s.rel_path,
                     "video": v.rel_path,
-                    "renamed": Path(s.rel_path).stem.casefold() != Path(v.rel_path).stem.casefold()
+                    "renamed": name_key(Path(s.rel_path).stem) != name_key(Path(v.rel_path).stem)
                     or s.folder_key != v.folder_key,
                     "sources": [s.id_source, v.id_source],
                 }

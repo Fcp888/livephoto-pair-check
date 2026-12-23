@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import shutil
 import stat
 import tempfile
 
-from .scanner import scan_library
+from .scanner import name_key, scan_library
 
 
 def _sha256(path: Path) -> str:
@@ -42,7 +43,16 @@ def _publish(staged: Path, target: Path) -> None:
     if os.name == "nt":
         staged.rename(target)
     else:
-        os.link(staged, target)
+        try:
+            os.link(staged, target)
+        except OSError as exc:
+            if exc.errno in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.EPERM, errno.EXDEV):
+                raise OSError(
+                    exc.errno,
+                    f"Destination filesystem does not support hard links ({target.parent}). "
+                    "Use a local POSIX volume instead of exFAT/FAT32/some SMB mounts.",
+                ) from exc
+            raise
 
 
 def _copy_pair(root: Path, dest: Path, pair: dict) -> None:
@@ -85,7 +95,7 @@ def copy_paired(root: Path, dest: Path, *, apply: bool = False, use_exiftool: bo
         raise ValueError(f"destination is not a directory: {dest}")
 
     scan = scan_library(root, use_exiftool=use_exiftool)
-    taken = {entry.stem.casefold() for entry in dest.iterdir()} if dest.exists() else set()
+    taken = {name_key(entry.stem) for entry in dest.iterdir()} if dest.exists() else set()
     pairs = scan["confirmed_pairs"]
     next_number: dict[str, int] = {}
     for pair in pairs:
@@ -94,14 +104,14 @@ def copy_paired(root: Path, dest: Path, *, apply: bool = False, use_exiftool: bo
             if not (root / path).resolve(strict=True).is_relative_to(root):
                 raise ValueError(f"source points outside the library: {path}")
         base = still.stem
-        key = base.casefold()
+        key = name_key(base)
         stem = base
         number = next_number.get(key, 2)
-        while stem.casefold() in taken:
+        while name_key(stem) in taken:
             stem = f"{base}_{number}"
             number += 1
         next_number[key] = number
-        taken.add(stem.casefold())
+        taken.add(name_key(stem))
         pair["out_still"] = stem + still.suffix.upper()
         pair["out_video"] = stem + video.suffix.upper()
 

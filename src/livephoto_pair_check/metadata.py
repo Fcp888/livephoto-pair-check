@@ -347,7 +347,7 @@ def _exiftool_fallback(path: Path) -> str | None:
         return None
     try:
         res = subprocess.run(
-            [exe, "-j", "-ContentIdentifier", "-MediaGroupUUID", str(path)],
+            [exe, "-charset", "filename=UTF8", "-j", "-ContentIdentifier", "-MediaGroupUUID", "--", str(path)],
             capture_output=True,
             encoding="utf-8",
             errors="replace",

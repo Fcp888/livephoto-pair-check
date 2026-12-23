@@ -58,12 +58,18 @@ def main(argv: list[str] | None = None) -> int:
             use_exiftool=not args.no_exiftool,
             recursive=not args.no_recursive,
         )
-        for flag, writer in ((args.csv, csv_manifest), (args.report, html_report)):
+        if args.csv and args.report and (
+            args.csv.resolve() == args.report.resolve()
+            or (args.csv.exists() and args.report.exists() and args.csv.samefile(args.report))
+        ):
+            raise ValueError("--csv and --report require different paths")
+        for flag, writer, is_csv in ((args.csv, csv_manifest, True), (args.report, html_report, False)):
             if flag:
                 if flag.exists() and not args.force:
                     raise ValueError(f"output already exists (use --force): {flag}")
                 flag.parent.mkdir(parents=True, exist_ok=True)
-                flag.write_text(writer(result), encoding="utf-8")
+                with flag.open("w", encoding="utf-8", newline="" if is_csv else None) as fh:
+                    fh.write(writer(result))
 
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -74,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if has_issues else 0
     except (ValueError, OSError) as exc:
         if getattr(args, "json", False):
-            print(json.dumps({"error": str(exc)}))
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 2
